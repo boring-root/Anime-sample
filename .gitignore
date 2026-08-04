@@ -1,0 +1,12 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+
+# Matplotlib cache
+.matplotlib-cache/
+
+# VS Code
+.vscode/
