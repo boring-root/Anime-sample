@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Anime Energy Beam — Hand-Tracked Webcam VFX</title>
+  <meta name="description" content="Open both palms toward each other in front of your webcam to charge an anime-style energy beam. Runs entirely in your browser." />
+  <style>
+    :root { color-scheme: dark; --fg: #e6f5ff; --muted: #8fa6bd; --accent: #4fb6ff; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #05070c; color: var(--fg);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    main { min-height: 100%; display: grid; place-items: center; padding: 16px; }
+    .stage { position: relative; width: min(100%, 960px); aspect-ratio: 16 / 9; background: #000;
+      border-radius: 14px; overflow: hidden; box-shadow: 0 0 60px rgba(79,182,255,.15); }
+    canvas { display: block; width: 100%; height: 100%; }
+    video { display: none; }
+    .overlay { position: absolute; inset: 0; display: grid; place-items: center; text-align: center;
+      padding: 24px; background: radial-gradient(circle at 50% 40%, #0d1a2e 0%, #05070c 70%); }
+    .overlay[hidden] { display: none; }
+    h1 { margin: 0 0 8px; font-size: clamp(1.5rem, 4vw, 2.4rem); letter-spacing: .02em; }
+    p { margin: 0 0 18px; color: var(--muted); max-width: 52ch; line-height: 1.5; }
+    button { font: inherit; font-weight: 600; color: #04101d; background: var(--accent); border: 0;
+      border-radius: 999px; padding: 12px 26px; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: progress; }
+    .error { color: #ff8a8a; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 12px; }
+    .controls button { background: #142236; color: var(--fg); padding: 8px 16px; font-weight: 500; }
+    .hint { margin-top: 10px; font-size: .85rem; color: var(--muted); text-align: center; }
+    kbd { background: #142236; border-radius: 4px; padding: 1px 6px; font-size: .8em; }
+  </style>
+</head>
+<body>
+<main>
+  <div>
+    <div class="stage">
+      <canvas id="canvas" width="960" height="540"></canvas>
+      <video id="video" playsinline muted></video>
+      <div class="overlay" id="overlay">
+        <div>
+          <h1>Anime Energy Beam</h1>
+          <p>Open both palms and aim your fingers at each other to fire a beam. Everything runs locally in your browser — no video leaves your device.</p>
+          <button id="start">Start camera</button>
+          <p id="status" style="margin-top:14px"></p>
+        </div>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btn-theme">Color theme</button>
+      <button id="btn-skeleton">Skeleton</button>
+      <button id="btn-minus">Intensity −</button>
+      <button id="btn-plus">Intensity +</button>
+    </div>
+    <div class="hint">Keys: <kbd>c</kbd> color · <kbd>s</kbd> skeleton · <kbd>+</kbd>/<kbd>-</kbd> intensity</div>
+  </div>
+</main>
+
+<script type="module">
+  const MP_VERSION = "1.4.0";
+  const MP_BASE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
+  const MODEL_URL = "/hand_landmarker.task";
+
+  const W = 960, H = 540;
+  const PALM_IDS = [0, 5, 9, 13, 17];
+  const TIP_MCP = [[8, 5], [12, 9], [16, 13], [20, 17]];
+  const CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+    [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+  // RGB versions of the original BGR themes.
+  const THEMES = [
+    { name: "blue-white plasma", glow: [20,120,255], core: [245,255,255], particle: [120,210,255] },
+    { name: "gold repulsor",     glow: [255,170,0],  core: [255,255,190], particle: [255,240,0] },
+    { name: "magenta rift",      glow: [210,0,255],  core: [255,235,255], particle: [255,110,255] },
+    { name: "green reactor",     glow: [80,255,60],  core: [230,255,220], particle: [170,255,150] },
+  ];
+
+  const canvas = document.getElementById("canvas");
+  const ctx = canvas.getContext("2d");
+  const video = document.getElementById("video");
+  const overlay = document.getElementById("overlay");
+  const startBtn = document.getElementById("start");
+  const statusEl = document.getElementById("status");
+
+  const state = { theme: 0, intensity: 1.0, skeleton: false, fps: 0 };
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const rgba = (c, a = 1) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1]];
+  const len = (v) => Math.hypot(v[0], v[1]);
+  const dist = (a, b) => len(sub(a, b));
+  const mean = (pts) => { let x = 0, y = 0; for (const p of pts) { x += p[0]; y += p[1]; } return [x / pts.length, y / pts.length]; };
+
+  // ---- controls ----
+  const actions = {
+    theme: () => state.theme = (state.theme + 1) % THEMES.length,
+    skeleton: () => state.skeleton = !state.skeleton,
+    plus: () => state.intensity = clamp(+(state.intensity + 0.1).toFixed(1), 0.4, 2.4),
+    minus: () => state.intensity = clamp(+(state.intensity - 0.1).toFixed(1), 0.4, 2.4),
+  };
+  document.getElementById("btn-theme").onclick = actions.theme;
+  document.getElementById("btn-skeleton").onclick = actions.skeleton;
+  document.getElementById("btn-plus").onclick = actions.plus;
+  document.getElementById("btn-minus").onclick = actions.minus;
+  window.addEventListener("keydown", (e) => {
+    const k = e.key;
+    if (k === "c") actions.theme();
+    else if (k === "s") actions.skeleton();
+    else if (k === "+" || k === "=") actions.plus();
+    else if (k === "-" || k === "_") actions.minus();
+  });
+
+  // ---- hand geometry (ported from anime_energy_beam.py) ----
+  const palmCenter = (pts) => mean(PALM_IDS.map((i) => pts[i]));
+
+  function isPalmOpen(pts) {
+    const wrist = pts[0];
+    let extended = 0;
+    for (const [tip, mcp] of TIP_MCP) if (dist(pts[tip], wrist) > dist(pts[mcp], wrist) * 1.35) extended++;
+    return extended >= 3;
+  }
+
+  function palmsFaceEachOther(a, b, ca, cb) {
+    const aimA = sub(mean([8,12,16,20].map((i) => a[i])), ca);
+    const aimB = sub(mean([8,12,16,20].map((i) => b[i])), cb);
+    const toB = sub(cb, ca), toA = sub(ca, cb);
+    const ls = [aimA, aimB, toB, toA].map(len);
+    if (Math.min(...ls) < 1e-5) return false;
+    const dot = (u, lu, v, lv) => (u[0] * v[0] + u[1] * v[1]) / (lu * lv);
+    return dot(aimA, ls[0], toB, ls[2]) > 0.35 && dot(aimB, ls[1], toA, ls[3]) > 0.35;
+  }
+
+  let previous = [];
+  function smooth(centers, alpha = 0.45) {
+    if (!centers.length) { previous = []; return []; }
+    const unused = previous.slice();
+    const out = centers.map((c) => {
+      if (!unused.length) return c;
+      let best = 0;
+      for (let i = 1; i < unused.length; i++) if (dist(c, unused[i]) < dist(c, unused[best])) best = i;
+      const old = unused.splice(best, 1)[0];
+      return [alpha * c[0] + (1 - alpha) * old[0], alpha * c[1] + (1 - alpha) * old[1]];
+    });
+    previous = out.map((p) => p.slice());
+    return out;
+  }
+
+  // ---- drawing (additive "lighter" blending, like cv2.add) ----
+  function drawOrb(c, t, theme, k) {
+    const pulse = 0.5 + 0.5 * Math.sin(t * 6.5);
+    const r = (18 + pulse * 7) * k;
+    const [x, y] = c;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r * 4.2);
+    g.addColorStop(0, rgba(theme.glow, 0.95));
+    g.addColorStop(0.35, rgba(theme.glow, 0.55));
+    g.addColorStop(1, rgba(theme.glow, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(x, y, r * 4.2, 0, Math.PI * 2); ctx.fill();
+
+    const core = ctx.createRadialGradient(x, y, 0, x, y, r * 1.2);
+    core.addColorStop(0, "rgba(255,255,255,1)");
+    core.addColorStop(0.5, rgba(theme.core, 1));
+    core.addColorStop(1, rgba(theme.core, 0));
+    ctx.fillStyle = core;
+    ctx.beginPath(); ctx.arc(x, y, r * 1.2, 0, Math.PI * 2); ctx.fill();
+  }
+
+  function beamPath(s, e, t, k) {
+    const v = sub(e, s), d = len(v);
+    if (d < 2) return [s, e];
+    const dir = [v[0] / d, v[1] / d], perp = [-dir[1], dir[0]];
+    const count = Math.round(clamp(d / 18, 16, 56));
+    const charge = clamp(1.8 - d / 520, 0.75, 1.8);
+    const amp = (8 + d * 0.018) * k * charge;
+    const pts = [];
+    for (let i = 0; i < count; i++) {
+      const u = i / (count - 1);
+      const fade = Math.sin(Math.PI * u);
+      const wave = Math.sin(u * 24 + t * 11) + 0.55 * Math.sin(u * 53 - t * 17) + 0.25 * Math.sin(u * 91 + t * 23);
+      const off = wave * amp * fade;
+      pts.push([s[0] + v[0] * u + perp[0] * off, s[1] + v[1] * u + perp[1] * off]);
+    }
+    return pts;
+  }
+
+  function strokePath(pts, color, width, blur = 0, shadow = color) {
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.strokeStyle = color; ctx.lineWidth = width;
+    ctx.shadowBlur = blur; ctx.shadowColor = shadow;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+
+  function drawParticles(path, t, theme, k) {
+    const segs = []; let total = 0;
+    for (let i = 0; i < path.length - 1; i++) { const l = dist(path[i + 1], path[i]); segs.push(l); total += l; }
+    if (total < 1) return;
+    const cum = [0]; for (const l of segs) cum.push(cum[cum.length - 1] + l);
+    ctx.fillStyle = rgba(theme.particle, 1);
+    ctx.shadowColor = rgba(theme.glow, 1); ctx.shadowBlur = 8;
+    const N = 18;
+    for (let i = 0; i < N; i++) {
+      const phase = ((t * (0.55 + 0.03 * i) + i / N) % 1 + 1) % 1;
+      const target = phase * total;
+      let idx = 0; while (idx < segs.length - 1 && cum[idx + 1] <= target) idx++;
+      const local = (target - cum[idx]) / Math.max(segs[idx], 1e-5);
+      const x = path[idx][0] * (1 - local) + path[idx + 1][0] * local;
+      const y = path[idx][1] * (1 - local) + path[idx + 1][1] * local;
+      const sparkle = 1 + 0.5 * Math.sin(t * 18 + i * 1.7);
+      ctx.beginPath(); ctx.arc(x, y, Math.max(1, (2.5 + sparkle * 2.5) * k), 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+  }
+
+  function drawBeam(s, e, t, theme, k) {
+    const d = dist(s, e);
+    if (d < 8) return;
+    const path = beamPath(s, e, t, k);
+    const charge = clamp(1.8 - d / 520, 0.75, 1.8);
+    const glowW = (24 + charge * 16) * k;
+    const coreW = (5 + charge * 4) * k;
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+    strokePath(path, rgba(theme.glow, 0.35), glowW, glowW * 1.2, rgba(theme.glow, 0.9));
+    strokePath(path, rgba(theme.glow, 0.7), Math.max(8, glowW / 2), glowW * 0.6, rgba(theme.glow, 1));
+    strokePath(path, rgba(theme.core, 1), Math.max(2, coreW), 10, rgba(theme.glow, 1));
+    strokePath(beamPath(s, e, t + 0.37, k * 0.65), "rgba(255,255,255,1)", Math.max(1, coreW / 2));
+    drawParticles(path, t, theme, k);
+  }
+
+  function drawSkeleton(hands) {
+    ctx.strokeStyle = "rgb(210,255,40)"; ctx.lineWidth = 1; ctx.fillStyle = "#fff";
+    for (const pts of hands) {
+      for (const [a, b] of CONNECTIONS) { ctx.beginPath(); ctx.moveTo(...pts[a]); ctx.lineTo(...pts[b]); ctx.stroke(); }
+      for (const p of pts) { ctx.beginPath(); ctx.arc(p[0], p[1], 2, 0, Math.PI * 2); ctx.fill(); }
+    }
+  }
+
+  function drawHud(theme) {
+    const text = `${state.fps.toFixed(1).padStart(4)} FPS | ${theme.name} | intensity ${state.intensity.toFixed(1)} | skeleton ${state.skeleton ? "on" : "off"}`;
+    ctx.font = "16px ui-monospace, Menlo, monospace";
+    ctx.lineWidth = 4; ctx.strokeStyle = "#000"; ctx.strokeText(text, 14, 28);
+    ctx.fillStyle = "rgb(255,245,230)"; ctx.fillText(text, 14, 28);
+  }
+
+  // ---- main loop ----
+  let landmarker = null, startTime = 0, lastFrame = 0, lastVideoTime = -1, lastResult = null;
+
+  function frame() {
+    const now = performance.now();
+    const t = (now - startTime) / 1000;
+
+    // Mirror the camera like the Python version (cv2.flip(frame, 1)), cover-fit to 16:9.
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const scale = Math.max(W / vw, H / vh);
+    const dw = vw * scale, dh = vh * scale, dx = (W - dw) / 2, dy = (H - dh) / 2;
+    ctx.save(); ctx.globalCompositeOperation = "source-over";
+    ctx.setTransform(-1, 0, 0, 1, W, 0);
+    ctx.drawImage(video, dx, dy, dw, dh);
+    ctx.restore();
+
+    if (video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      lastResult = landmarker.detectForVideo(video, now);
+    }
+
+    const hands = [], centers = [], open = [];
+    for (const lms of lastResult?.landmarks ?? []) {
+      const pts = lms.map((lm) => [W - (dx + lm.x * dw), dy + lm.y * dh]);
+      hands.push(pts); centers.push(palmCenter(pts)); open.push(isPalmOpen(pts));
+    }
+    const smoothed = smooth(centers);
+    const theme = THEMES[state.theme];
+    const allOpen = open.length > 0 && open.every(Boolean);
+
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    if (allOpen) for (const c of smoothed) drawOrb(c, t, theme, state.intensity);
+    if (smoothed.length === 2 && allOpen && palmsFaceEachOther(hands[0], hands[1], smoothed[0], smoothed[1])) {
+      drawBeam(smoothed[0], smoothed[1], t, theme, state.intensity);
+    }
+    ctx.restore();
+
+    if (state.skeleton) drawSkeleton(hands);
+
+    const dt = (now - lastFrame) / 1000; lastFrame = now;
+    const inst = dt > 0 ? 1 / dt : 0;
+    state.fps = state.fps === 0 ? inst : state.fps * 0.9 + inst * 0.1;
+    drawHud(theme);
+
+    requestAnimationFrame(frame);
+  }
+
+  async function start() {
+    startBtn.disabled = true;
+    statusEl.className = "";
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser does not support camera access.");
+      statusEl.textContent = "Loading hand tracking model…";
+      const { FilesetResolver, HandLandmarker } = await import(`${MP_BASE}/vision_bundle.mjs`);
+      const fileset = await FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
+      const opts = (delegate) => ({
+        baseOptions: { modelAssetPath: MODEL_URL, delegate },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.55,
+        minHandPresenceConfidence: 0.55,
+        minTrackingConfidence: 0.55,
+      });
+      try { landmarker = await HandLandmarker.createFromOptions(fileset, opts("GPU")); }
+      catch { landmarker = await HandLandmarker.createFromOptions(fileset, opts("CPU")); }
+
+      statusEl.textContent = "Waiting for camera permission…";
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 960 }, height: { ideal: 540 }, facingMode: "user" }, audio: false,
+      });
+      video.srcObject = stream;
+      await video.play();
+      overlay.hidden = true;
+      startTime = lastFrame = performance.now();
+      requestAnimationFrame(frame);
+    } catch (err) {
+      console.error(err);
+      statusEl.className = "error";
+      statusEl.textContent = err?.name === "NotAllowedError"
+        ? "Camera access was blocked. Allow the camera in your browser settings and try again."
+        : `Could not start: ${err?.message || err}`;
+      startBtn.disabled = false;
+    }
+  }
+  startBtn.addEventListener("click", start);
+</script>
+</body>
+</html>
